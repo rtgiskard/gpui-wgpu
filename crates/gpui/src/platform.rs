@@ -2749,6 +2749,9 @@ pub struct WindowOptions {
     /// Window minimum size
     pub window_min_size: Option<Size<Pixels>>,
 
+    /// Prefer floating placement when opening a Wayland toplevel. The compositor decides placement.
+    pub open_floating: bool,
+
     /// Whether to use client or server-side decorations on X11 and Wayland.
     /// The platform may ignore requests it cannot satisfy.
     pub window_decorations: Option<WindowDecorations>,
@@ -2821,6 +2824,9 @@ pub struct WindowParams {
 
     pub window_min_size: Option<Size<Pixels>>,
 
+    /// Prefer floating placement at initial mapping on Wayland.
+    pub open_floating: bool,
+
     #[cfg(target_os = "macos")]
     pub tabbing_identifier: Option<String>,
 }
@@ -2882,6 +2888,7 @@ impl Default for WindowOptions {
             icon: None,
             app_id: None,
             window_min_size: None,
+            open_floating: false,
             window_decorations: None,
             tabbing_identifier: None,
         }

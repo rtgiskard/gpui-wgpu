@@ -134,6 +134,7 @@ pub struct WaylandWindowState {
     hovered: bool,
     redraw_requested: bool,
     presentation: PresentationState,
+    min_size_after_map: Option<Size<Pixels>>,
     pending_frame_callback: Option<wl_callback::WlCallback>,
     in_progress_configure: Option<InProgressConfigure>,
     resize_throttle: bool,
@@ -281,10 +282,6 @@ impl WaylandSurfaceState {
         } else {
             None
         };
-
-        if let Some(size) = params.window_min_size {
-            toplevel.set_min_size(f32::from(size.width) as i32, f32::from(size.height) as i32);
-        }
 
         // Attempt to set up window decorations based on the requested configuration
         let decoration = globals
@@ -593,6 +590,7 @@ impl WaylandWindowState {
             WgpuRenderer::new(gpu_context, &raw_window, config, compositor_gpu)?
         };
 
+        let mut min_size_after_map = None;
         if let WaylandSurfaceState::Xdg(ref xdg_state) = surface_state {
             if let Some(title) = options.titlebar.and_then(|titlebar| titlebar.title) {
                 xdg_state.toplevel.set_title(title.to_string());
@@ -605,9 +603,26 @@ impl WaylandWindowState {
             // Set max window size based on the GPU's maximum texture dimension.
             // This prevents the window from being resized larger than what the GPU can render.
             let max_texture_size = renderer.max_texture_size() as i32;
-            xdg_state
-                .toplevel
-                .set_max_size(max_texture_size, max_texture_size);
+            if options.open_floating {
+                let min = options.window_min_size.unwrap_or_default();
+                let size = options.bounds.size;
+                let width =
+                    (f32::from(size.width.max(min.width)) as i32).clamp(1, max_texture_size);
+                let height =
+                    (f32::from(size.height.max(min.height)) as i32).clamp(1, max_texture_size);
+                xdg_state.toplevel.set_min_size(width, height);
+                xdg_state.toplevel.set_max_size(width, height);
+                min_size_after_map = Some(min);
+            } else {
+                if let Some(size) = options.window_min_size {
+                    xdg_state
+                        .toplevel
+                        .set_min_size(f32::from(size.width) as i32, f32::from(size.height) as i32);
+                }
+                xdg_state
+                    .toplevel
+                    .set_max_size(max_texture_size, max_texture_size);
+            }
         }
 
         Ok(Self {
@@ -644,6 +659,7 @@ impl WaylandWindowState {
             redraw_requested: false,
             presentation: PresentationState::Unpresented,
             pending_frame_callback: None,
+            min_size_after_map,
             in_progress_window_controls: None,
             window_controls: WindowControls::default(),
             client_inset: None,
@@ -2169,6 +2185,16 @@ impl PlatformWindow for WaylandWindow {
             state.pending_frame_callback = Some(callback);
         }
         if renderer.draw(scene) {
+            // Keep the fixed-size hint through the first buffer commit used for placement.
+            if let Some(min) = state.min_size_after_map.take()
+                && let WaylandSurfaceState::Xdg(xdg) = &state.surface_state
+            {
+                let max = renderer.max_texture_size() as i32;
+                xdg.toplevel
+                    .set_min_size(f32::from(min.width) as i32, f32::from(min.height) as i32);
+                xdg.toplevel.set_max_size(max, max);
+                state.surface.commit();
+            }
             state.presentation = PresentationState::Presented;
             self.0.frame_loop.set(FrameLoop::AwaitingCallback);
         } else {
