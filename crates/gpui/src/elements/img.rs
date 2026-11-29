@@ -1,9 +1,9 @@
 use crate::{
     AnyElement, AnyImageCache, App, Asset, AssetLogger, Bounds, DefiniteLength, Element, ElementId,
-    Entity, GlobalElementId, Hitbox, Image, ImageBlurEdge, ImageCache, ImageEffects, ImagePreblur,
-    InspectorElementId, InteractiveElement, Interactivity, IntoElement, LayoutId, Length,
-    ObjectFit, Pixels, RenderImage, Resource, SharedString, SharedUri, StyleRefinement, Styled,
-    Task, Transformation, Window, decode_static_image, decode_webp_image, px,
+    Entity, GlobalElementId, Hitbox, Image, ImageCache, ImageEffects, ImagePreblur,
+    InspectorElementId, InteractiveElement, Interactivity, IntoElement, LayoutId, Length, ObjectFit,
+    Pixels, RenderImage, Resource, SharedString, SharedUri, StyleRefinement, Styled, Task,
+    Transformation, Window, decode_static_image, decode_webp_image, px,
 };
 use anyhow::Result;
 
@@ -870,7 +870,8 @@ impl From<image::ImageError> for ImageCacheError {
 mod tests {
     use super::*;
     use crate::{
-        AppContext as _, ParentElement as _, TestAppContext, canvas, div, point, px, size,
+        AppContext as _, ImageBlurEdge, ParentElement as _, TestAppContext, canvas, div, point, px,
+        size,
     };
     use image::{Frame, ImageBuffer, Rgba};
 
