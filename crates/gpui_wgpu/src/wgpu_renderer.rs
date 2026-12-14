@@ -269,8 +269,10 @@ struct WgpuResources {
     device: Arc<wgpu::Device>,
     queue: Arc<wgpu::Queue>,
     pipelines: WgpuPipelines,
+    tracker: Rc<crate::submission::SubmissionTracker>,
     materials: Rc<RefCell<MaterialRenderer>>,
-    material_maintenance: Rc<dyn Fn(bool) -> bool>,
+    programs: Rc<RefCell<crate::gpu_program::ProgramRenderer>>,
+    gpu_maintenance: gpui::GpuMaintenanceHandle,
     cg_water: Option<cg_water::CgWaterRenderer>,
     scene_filters: Option<SceneFilters>,
     bind_group_layouts: WgpuBindGroupLayouts,
@@ -1196,7 +1198,7 @@ impl WgpuRenderer {
         // Surface acquisition can fail or be deliberately skipped. Maintenance
         // still belongs to the real scene/window lifecycle in all those cases.
         if let Some(core) = self.core() {
-            core.register_material_maintenance(scene);
+            core.register_gpu_maintenance(scene);
         }
         #[cfg(target_family = "wasm")]
         if self.device_lost() {
@@ -1417,35 +1419,55 @@ impl WgpuRendererCore {
             ],
         });
         let max_texture_size = device.limits().max_texture_dimension_2d;
+        let tracker = Rc::new(crate::submission::SubmissionTracker::default());
         let materials = Rc::new(RefCell::new(MaterialRenderer::new(
-            &device,
+            tracker.clone(),
             target_format,
             alpha_mode,
             rendering_params.path_sample_count,
             context.adapter.get_downlevel_capabilities().flags,
         )));
-        let material_maintenance: Rc<dyn Fn(bool) -> bool> = {
+        let programs = Rc::new(RefCell::new(crate::gpu_program::ProgramRenderer::default()));
+        let gpu_maintenance: gpui::GpuMaintenanceHandle = {
             let materials = Rc::downgrade(&materials);
+            let programs = Rc::downgrade(&programs);
+            let tracker = Rc::downgrade(&tracker);
             let device = Arc::downgrade(&device);
             let errors = Arc::downgrade(context.errors());
             Rc::new(move |discard| {
-                let (Some(materials), Some(device), Some(errors)) =
-                    (materials.upgrade(), device.upgrade(), errors.upgrade())
-                else {
-                    return false;
+                let (Some(materials), Some(programs), Some(device), Some(errors)) = (
+                    materials.upgrade(),
+                    programs.upgrade(),
+                    device.upgrade(),
+                    errors.upgrade(),
+                ) else {
+                    return gpui::GpuMaintenance::default();
                 };
                 if errors.device_lost() {
-                    return false;
+                    return gpui::GpuMaintenance::default();
                 }
-                let pending = materials.borrow_mut().maintain(&device, discard);
-                pending && !errors.device_lost()
+                let Some(tracker) = tracker.upgrade() else {
+                    return gpui::GpuMaintenance::default();
+                };
+                let completed = tracker.poll(&device);
+                materials.borrow_mut().maintain(completed, discard);
+                programs.borrow_mut().maintain(completed, discard);
+                if errors.device_lost() {
+                    return gpui::GpuMaintenance::default();
+                }
+                gpui::GpuMaintenance {
+                    pending: tracker.pending(),
+                    redraw: tracker.take_redraw(discard),
+                }
             })
         };
 
         Self {
             resources: WgpuResources {
+                tracker,
                 materials,
-                material_maintenance,
+                programs,
+                gpu_maintenance,
                 scene_filters: None,
                 cg_water: None,
                 device,
@@ -1663,8 +1685,8 @@ impl WgpuRendererCore {
         }
     }
 
-    fn register_material_maintenance(&self, scene: &Scene) {
-        scene.set_gpu_maintenance(self.resources.material_maintenance.clone());
+    fn register_gpu_maintenance(&self, scene: &Scene) {
+        scene.set_gpu_maintenance(self.resources.gpu_maintenance.clone());
     }
 
     fn render_frame(
@@ -1675,7 +1697,7 @@ impl WgpuRendererCore {
         premultiplied_alpha: bool,
         clear_color: wgpu::Color,
     ) -> Result<wgpu::SubmissionIndex> {
-        self.register_material_maintenance(scene);
+        self.register_gpu_maintenance(scene);
         anyhow::ensure!(
             size.width.0 > 0 && size.height.0 > 0,
             "invalid render target size: {size:?}"
@@ -1750,10 +1772,7 @@ impl WgpuRendererCore {
             self.release_frame_plan();
             self.atlas.before_submit();
             self.resources.queue.submit(std::iter::empty());
-            self.resources
-                .materials
-                .borrow_mut()
-                .submitted(&self.resources.queue);
+            self.resources.tracker.submit(&self.resources.queue);
         })
     }
 
@@ -1869,6 +1888,7 @@ impl WgpuRendererCore {
                 }
             }
         }
+        self.resources.tracker.begin_frame(&self.resources.device);
         let materials = self.resources.materials.borrow_mut().prepare(
             &self.resources.device,
             &scene.gpu_draws,
@@ -1886,6 +1906,19 @@ impl WgpuRendererCore {
                 .create_command_encoder(&wgpu::CommandEncoderDescriptor {
                     label: Some("main_encoder"),
                 });
+        let mut programs = self.resources.programs.borrow_mut();
+        programs.prepare(
+            crate::gpu_program::EncodeContext {
+                device: &self.resources.device,
+                queue: &self.resources.queue,
+                encoder: &mut encoder,
+            },
+            self.target_format,
+            &scene.gpu_draws,
+            size,
+            &self.resources.tracker,
+        );
+        drop(programs);
 
         {
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
@@ -1987,6 +2020,11 @@ impl WgpuRendererCore {
                     PrimitiveBatch::Gpu(range) => {
                         let mut indices = range.peekable();
                         while let Some(index) = indices.next() {
+                            if matches!(scene.gpu_draws[index].source, gpui::GpuSource::Program(_))
+                            {
+                                self.resources.programs.borrow().draw(index, &mut pass);
+                                continue;
+                            }
                             let Some(draw) = materials.draws.get(&index) else {
                                 continue;
                             };
@@ -2138,10 +2176,8 @@ impl WgpuRendererCore {
             .resources()
             .queue
             .submit(std::iter::once(encoder.finish()));
-        self.resources
-            .materials
-            .borrow_mut()
-            .submitted(&self.resources.queue);
+        self.resources.programs.borrow_mut().submitted();
+        self.resources.tracker.submit(&self.resources.queue);
         self.maintain_instance_data_capacity(instance_offset, frame_start_capacity);
         Self::maintain_path_scratch_capacity(
             &mut self.path_vertices,

@@ -8,6 +8,10 @@ use gpui::{
 const RED: [u8; 4] = [255, 0, 0, 255];
 const BLUE: [u8; 4] = [0, 0, 255, 255];
 const BLACK: [u8; 4] = [0, 0, 0, 255];
+
+#[path = "gpu_program_tests.rs"]
+mod program_tests;
+
 fn limits() -> GpuLimits {
     GpuLimits {
         max_rectangles: 1024,
@@ -138,7 +142,9 @@ fn collapsed_shadows_render_at_fractional_scales() -> anyhow::Result<()> {
     }
 
     let mut cx = HeadlessAppContext::with_platform(
-        Arc::new(crate::CosmicTextSystem::new_without_system_fonts("sans-serif")),
+        Arc::new(crate::CosmicTextSystem::new_without_system_fonts(
+            "sans-serif",
+        )),
         Arc::new(()),
         || Ok(Some(Box::new(WgpuHeadlessRenderer::new()?))),
     );
@@ -271,7 +277,7 @@ fn still_water_rainfall_evolves_continuously_between_nearby_frames() -> anyhow::
     Ok(())
 }
 
-fn drain_material_maintenance(scene: &Scene, discard: bool) {
+fn drain_gpu_maintenance(scene: &Scene, discard: bool) {
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
     while scene.maintain_gpu_resources(discard) {
         assert!(
@@ -283,8 +289,7 @@ fn drain_material_maintenance(scene: &Scene, discard: bool) {
 }
 
 #[test]
-fn gpu_material_maintenance_drains_idle_work_preserves_visible_uploads_and_restores()
--> anyhow::Result<()> {
+fn gpu_maintenance_drains_idle_work_preserves_visible_uploads_and_restores() -> anyhow::Result<()> {
     let mut renderer = WgpuHeadlessRenderer::new()?;
     let publication = frame([1.0, 0.0, 0.0, 1.0]);
     let mut scene = Scene::default();
@@ -298,7 +303,7 @@ fn gpu_material_maintenance_drains_idle_work_preserves_visible_uploads_and_resto
     assert_eq!(renderer.core.resources.materials.borrow().stats().1, 1);
     // No second frame, queue submission, readback or blocking GPU wait is
     // needed to retire the final placement slab.
-    drain_material_maintenance(&scene, false);
+    drain_gpu_maintenance(&scene, false);
     let stats = renderer.core.resources.materials.borrow().stats();
     assert_eq!((stats.0, stats.1, stats.3), (1, 0, 1));
     assert_eq!(
@@ -315,7 +320,7 @@ fn gpu_material_maintenance_drains_idle_work_preserves_visible_uploads_and_resto
 
     // Hidden residency is discarded even while a non-scene CPU owner remains.
     // Completion, not CPU ownership, still controls in-flight storage release.
-    drain_material_maintenance(&scene, true);
+    drain_gpu_maintenance(&scene, true);
     let stats = renderer.core.resources.materials.borrow().stats();
     assert_eq!((stats.0, stats.1, stats.2), (0, 0, 0));
     assert_eq!(Arc::strong_count(&publication), cpu_owners);
@@ -417,8 +422,7 @@ fn underline_alpha_pixels(mut renderer: WgpuHeadlessRenderer) -> anyhow::Result<
 }
 
 #[test]
-fn gpu_material_maintenance_handles_do_not_pin_recovered_or_closed_renderer() -> anyhow::Result<()>
-{
+fn gpu_maintenance_handles_do_not_pin_recovered_or_closed_renderer() -> anyhow::Result<()> {
     let mut renderer = WgpuHeadlessRenderer::new()?;
     let mut scene = Scene::default();
     scene.insert_primitive(draw(
@@ -1412,7 +1416,7 @@ fn gpu_rectangles_recording_error_retires_prepared_storage_and_recovers() -> any
     );
     // The error-path empty submission must be enough: do not rely on a later
     // successful frame to collect these initialized buffers.
-    drain_material_maintenance(&scene, true);
+    drain_gpu_maintenance(&scene, true);
     let retired = renderer.core.resources.materials.borrow().stats();
     assert_eq!((retired.0, retired.1, retired.2), (0, 0, 0));
     renderer.core.instance_data_capacity = capacity;

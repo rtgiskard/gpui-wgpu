@@ -83,7 +83,7 @@ pub struct Scene {
     /// Shared charged material-buffer budget; None preserves the renderer setting.
     /// Preserved when scene contents are cleared or replayed.
     pub gpu_material_budget: Option<u64>,
-    pub(crate) gpu_maintenance: RefCell<Option<Rc<dyn Fn(bool) -> bool>>>,
+    pub(crate) gpu_maintenance: RefCell<Option<GpuMaintenanceHandle>>,
     /// Window-owned filter admission policy, preserved across clear and cached replay.
     pub scene_filter_limits: SceneFilterLimits,
     pub underlines: Vec<Underline>,
@@ -93,13 +93,22 @@ pub struct Scene {
     pub surfaces: Vec<PaintSurface>,
 }
 
+#[doc(hidden)]
+#[derive(Default)]
+pub struct GpuMaintenance {
+    pub pending: bool,
+    pub redraw: bool,
+}
+#[doc(hidden)]
+pub type GpuMaintenanceHandle = Rc<dyn Fn(bool) -> GpuMaintenance>;
+
 #[expect(missing_docs)]
 impl Scene {
     /// Installs a renderer-generation maintenance handle. It must not own the
     /// renderer or its device; stale handles become inert after recovery/close.
     /// Called before surface acquisition, including frames that cannot present.
     #[doc(hidden)]
-    pub fn set_gpu_maintenance(&self, maintenance: Rc<dyn Fn(bool) -> bool>) {
+    pub fn set_gpu_maintenance(&self, maintenance: GpuMaintenanceHandle) {
         let mut current = self.gpu_maintenance.borrow_mut();
         if !current
             .as_ref()
@@ -117,7 +126,7 @@ impl Scene {
         self.gpu_maintenance
             .borrow()
             .as_ref()
-            .is_some_and(|maintain| maintain(discard))
+            .is_some_and(|maintain| maintain(discard).pending)
     }
 
     pub fn clear(&mut self) {

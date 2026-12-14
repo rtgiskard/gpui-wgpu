@@ -1,15 +1,13 @@
 //! Closed numerical palette materials, owned by one WgpuResources generation.
 //! Immutable mapped uploads and placements remain charged until completion;
 //! weak CPU owners, bounded metadata and completion callbacks prevent retention.
+use crate::submission::{MAX_PENDING_SUBMISSIONS, SubmissionTracker};
 use collections::{FxHashMap, FxHashSet};
 use gpui::{
     DevicePixels, GpuContent, GpuDraw, GpuFrame, GpuPalette, GpuSource, GpuValueMapping, Size,
 };
 use std::num::NonZeroU64;
-use std::sync::{
-    Arc, Weak,
-    atomic::{AtomicU64, Ordering},
-};
+use std::sync::{Arc, Weak};
 
 const SHADER: &str = concat!(
     include_str!("gpu_material.wgsl"),
@@ -70,8 +68,7 @@ mod budget_tests {
     }
 }
 const MAX_ALLOCATIONS: usize = 8192;
-const MAX_DRAWS: usize = 4096;
-const MAX_PENDING_SUBMISSIONS: u64 = 8;
+pub(crate) const MAX_DRAWS: usize = 4096;
 
 struct Upload {
     owner: Weak<GpuFrame>,
@@ -92,6 +89,14 @@ struct PlacementAllocation {
     bytes: u64,
     last_submission: u64,
 }
+
+#[derive(Clone, Copy, Default)]
+struct Reclaimable {
+    bytes: u64,
+    allocations: usize,
+}
+type PendingReleases = [Reclaimable; MAX_PENDING_SUBMISSIONS as usize];
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum MaterialKind {
     Rectangles,
@@ -254,10 +259,8 @@ pub(crate) struct MaterialRenderer {
     wanted: FxHashSet<u64>,
     wanted_palettes: FxHashSet<u64>,
     live_palettes: FxHashSet<u64>,
-    completed: Arc<AtomicU64>,
-    submitted: u64,
-    collected: u64,
-    preparing: bool,
+    last_collected: u64,
+    tracker: std::rc::Rc<SubmissionTracker>,
     bytes: u64,
     byte_limit: u64,
     allocation_limit: usize,
@@ -420,7 +423,7 @@ impl MaterialRenderer {
         }
     }
     pub(crate) fn new(
-        _device: &wgpu::Device,
+        tracker: std::rc::Rc<SubmissionTracker>,
         format: wgpu::TextureFormat,
         alpha: wgpu::CompositeAlphaMode,
         path_samples: u32,
@@ -437,10 +440,8 @@ impl MaterialRenderer {
             wanted: FxHashSet::default(),
             wanted_palettes: FxHashSet::default(),
             live_palettes: FxHashSet::default(),
-            completed: Arc::new(AtomicU64::new(0)),
-            submitted: 0,
-            collected: 0,
-            preparing: false,
+            last_collected: 0,
+            tracker,
             bytes: 0,
             byte_limit: MAX_BYTES,
             allocation_limit: MAX_ALLOCATIONS,
@@ -466,11 +467,58 @@ impl MaterialRenderer {
         }
     }
 
-    fn can_allocate(&self, bytes: u64, count: usize) -> bool {
-        material_bytes_admitted(self.bytes, bytes, self.byte_limit)
-            && (self.uploads.len() + self.palettes.len() + self.placements.len() + count)
-                * INITIALIZATION_COPIES as usize
-                <= self.allocation_limit
+    // Preparation already collected completed work. Only older placement slabs and
+    // uploads outside this scene's wanted sets will go away as the queue advances.
+    fn pending_releases(&self) -> PendingReleases {
+        let mut releases = PendingReleases::default();
+        let first = self.tracker.observed() + 1;
+        let mut record = |serial: u64, bytes: u64| {
+            let release = &mut releases[(serial - first) as usize];
+            release.bytes += bytes;
+            release.allocations += 1;
+        };
+        for slab in &self.placements {
+            record(slab.last_submission, slab.bytes);
+        }
+        for (key, upload) in &self.uploads {
+            if !self.wanted.contains(key) {
+                record(upload.last_submission, upload.bytes);
+            }
+        }
+        for (key, palette) in &self.palettes {
+            if !self.wanted_palettes.contains(key) {
+                record(palette.last_submission, palette.bytes);
+            }
+        }
+        releases
+    }
+
+    fn admit(&self, bytes: u64, count: usize, pending: &mut Option<PendingReleases>) -> bool {
+        let allocations = self.uploads.len() + self.palettes.len() + self.placements.len();
+        let fits = |used, allocated| {
+            material_bytes_admitted(used, bytes, self.byte_limit)
+                && (allocated + count) * INITIALIZATION_COPIES as usize <= self.allocation_limit
+        };
+        if fits(self.bytes, allocations) {
+            return true;
+        }
+        if self.tracker.pending() {
+            // Scan the cache at most once, only on pressure. New uploads are all
+            // wanted, and the current slab is reserved in each draw's full cost.
+            let releases = pending.get_or_insert_with(|| self.pending_releases());
+            let mut used = self.bytes;
+            let mut allocated = allocations;
+            let serials = self.tracker.observed() + 1..=self.tracker.submitted();
+            for (serial, release) in serials.zip(releases) {
+                used -= release.bytes;
+                allocated -= release.allocations;
+                if fits(used, allocated) {
+                    self.tracker.retry_after(serial);
+                    break;
+                }
+            }
+        }
+        false
     }
     /// Resolve each slot, including a cleared slot, once per recorded frame.
     fn resolve(&mut self, batches: &[GpuDraw]) -> Vec<Option<Arc<GpuFrame>>> {
@@ -478,6 +526,7 @@ impl MaterialRenderer {
         resolved.extend(batches.iter().take(MAX_DRAWS).map(|batch| {
             match &batch.source {
                 GpuSource::Fixed(frame) => Some(frame.clone()),
+                GpuSource::Program(_) => None,
                 GpuSource::Dynamic(state) => self
                     .states
                     .entry(Arc::as_ptr(state) as usize)
@@ -520,7 +569,6 @@ impl MaterialRenderer {
         size: Size<DevicePixels>,
         msaa_ranges: Option<&[std::ops::Range<usize>]>,
     ) -> PreparedMaterials {
-        debug_assert!(!self.preparing);
         if batches.is_empty()
             && self.uploads.is_empty()
             && self.palettes.is_empty()
@@ -529,9 +577,6 @@ impl MaterialRenderer {
             self.last_failure_kinds = 0;
             return PreparedMaterials::default();
         }
-        if self.submitted > self.completed.load(Ordering::Acquire) {
-            let _ = device.poll(wgpu::PollType::Poll);
-        }
         let mut resolved = self.resolve(batches);
         self.wanted.clear();
         self.wanted
@@ -539,7 +584,7 @@ impl MaterialRenderer {
         self.wanted_palettes.clear();
         self.wanted_palettes
             .extend(resolved.iter().flatten().map(|frame| frame.palette().id()));
-        self.collect_completed();
+        self.collect_completed(self.tracker.observed());
         let prepared = self.prepare_resolved(device, batches, size, msaa_ranges, &resolved);
         resolved.clear();
         self.resolved = resolved;
@@ -548,28 +593,20 @@ impl MaterialRenderer {
 
     /// No presentation, uploads or waits. Hidden scenes discard their wanted
     /// set, but in-flight storage stays charged until its completion callback.
-    pub(crate) fn maintain(&mut self, device: &wgpu::Device, discard: bool) -> bool {
-        debug_assert!(!self.preparing);
-        let changed = discard && (!self.wanted.is_empty() || !self.wanted_palettes.is_empty());
-        if discard {
+    pub(crate) fn maintain(&mut self, completed: u64, discard: bool) {
+        let detach = discard && !self.wanted.is_empty();
+        if !detach && completed == self.last_collected {
+            return;
+        }
+        if detach {
             self.wanted.clear();
             self.wanted_palettes.clear();
         }
-        if self.submitted > self.completed.load(Ordering::Acquire) {
-            let _ = device.poll(wgpu::PollType::Poll);
-        }
-        if changed || self.completed.load(Ordering::Acquire) > self.collected {
-            self.collect_completed();
-        }
-        // Another thread may deliver completion just after collection. Stop
-        // only at the watermark whose resources we actually reclaimed, never
-        // at a newer atomic value that would strand the final allocations.
-        self.submitted > self.collected
+        self.collect_completed(completed);
     }
 
-    fn collect_completed(&mut self) {
-        let completed = self.completed.load(Ordering::Acquire);
-        self.collected = completed;
+    fn collect_completed(&mut self, completed: u64) {
+        self.last_collected = completed;
         self.placements.retain(|allocation| {
             if allocation.last_submission <= completed {
                 self.bytes -= allocation.bytes;
@@ -613,7 +650,6 @@ impl MaterialRenderer {
         msaa_ranges: Option<&[std::ops::Range<usize>]>,
         resolved: &[Option<Arc<GpuFrame>>],
     ) -> PreparedMaterials {
-        let completed = self.completed.load(Ordering::Acquire);
         let mut prepared = PreparedMaterials::default();
         let mut skipped = [batches.len().saturating_sub(MAX_DRAWS), 0, 0, 0, 0];
         let mut first_upload_error = None;
@@ -637,12 +673,12 @@ impl MaterialRenderer {
         if self.program.is_none() {
             return prepared;
         }
-        if self.submitted - completed >= MAX_PENDING_SUBMISSIONS {
+        let Some(serial) = self.tracker.next() else {
             skipped[4] = resolved.len();
             self.report_skipped(skipped, None);
             return prepared;
-        }
-        let serial = self.submitted + 1;
+        };
+        let mut pending = None;
         let limits = device.limits();
         let placement_stride =
             PLACEMENT_SIZE.next_multiple_of(u64::from(limits.min_uniform_buffer_offset_alignment));
@@ -677,22 +713,24 @@ impl MaterialRenderer {
             }
             let placement_offset = prepared.draws.len() as u64 * placement_stride;
             let placement_bytes = placement_offset + PLACEMENT_SIZE;
-            if placement_offset > u64::from(u32::MAX)
-                || placement_bytes > limits.max_buffer_size
-                || !self.can_allocate(placement_bytes, 1)
-            {
+            if placement_offset > u64::from(u32::MAX) || placement_bytes > limits.max_buffer_size {
                 skipped[3] += 1;
                 continue;
             }
             let key = frame.id();
-            if !self.uploads.contains_key(&key) {
-                if let Err(error) = self.upload(device, frame, serial, placement_bytes) {
-                    skipped[2] += 1;
-                    if first_upload_error.is_none() {
-                        first_upload_error = Some(error);
-                    }
+            if self.uploads.contains_key(&key) {
+                if !self.admit(placement_bytes, 1, &mut pending) {
+                    skipped[3] += 1;
                     continue;
                 }
+            } else if let Err(error) =
+                self.upload(device, frame, serial, placement_bytes, &mut pending)
+            {
+                skipped[2] += 1;
+                if first_upload_error.is_none() {
+                    first_upload_error = Some(error);
+                }
+                continue;
             }
             // Only admitted draws demand a pipeline; replay retains each variant.
             self.ensure_pipeline(device, kind);
@@ -705,7 +743,7 @@ impl MaterialRenderer {
                 .last_submission = serial;
             // Reused uploads also advance their retirement serial. Even if the
             // placement mapping below fails, that serial needs a queue callback.
-            self.preparing = true;
+            self.tracker.mark_used();
             prepared.draws.insert(
                 index,
                 PreparedDraw {
@@ -784,7 +822,10 @@ impl MaterialRenderer {
                 last_submission: serial,
             });
             self.bytes += charge;
-            self.preparing = true;
+            self.tracker.mark_used();
+            // A partial frame adds a fresh placement slab. Retrying before it
+            // retires can reproduce the same shortfall indefinitely.
+            self.tracker.defer_retry_until_submission();
         }
         self.report_skipped(skipped, first_upload_error.as_ref());
         prepared
@@ -795,6 +836,7 @@ impl MaterialRenderer {
         frame: &Arc<GpuFrame>,
         serial: u64,
         placement_bytes: u64,
+        pending: &mut Option<PendingReleases>,
     ) -> anyhow::Result<()> {
         let limits = device.limits();
         let data_size = match frame.content() {
@@ -835,7 +877,11 @@ impl MaterialRenderer {
         let bytes = data_size + if new_palette { palette_size } else { 0 };
         // Admission reserves the complete aligned placement slab, including earlier draws.
         anyhow::ensure!(
-            self.can_allocate(bytes + placement_bytes, 2 + usize::from(new_palette)),
+            self.admit(
+                bytes + placement_bytes,
+                2 + usize::from(new_palette),
+                pending
+            ),
             "aggregate GPU material resource limit exceeded"
         );
         if new_palette {
@@ -862,7 +908,7 @@ impl MaterialRenderer {
             );
             self.bytes += charge;
             // A later data mapping failure must still retire this initialized palette.
-            self.preparing = true;
+            self.tracker.mark_used();
             #[cfg(test)]
             {
                 self.palette_upload_count += 1;
@@ -902,7 +948,7 @@ impl MaterialRenderer {
             },
         );
         self.bytes += charge;
-        self.preparing = true;
+        self.tracker.mark_used();
         #[cfg(test)]
         {
             self.upload_count += 1;
@@ -924,20 +970,6 @@ impl MaterialRenderer {
         );
         pass.set_bind_group(1, &draw.data, &[]);
         pass.draw(0..draw.vertices, 0..draw.instances);
-    }
-    /// record_frame calls this after submission or its error-path flush.
-    /// No unsubmitted recording escapes accounting; at most eight callbacks.
-    pub(crate) fn submitted(&mut self, queue: &wgpu::Queue) {
-        if !self.preparing {
-            return;
-        }
-        self.preparing = false;
-        self.submitted += 1;
-        let serial = self.submitted;
-        let completed = self.completed.clone();
-        queue.on_submitted_work_done(move || {
-            completed.fetch_max(serial, Ordering::Release);
-        });
     }
 }
 fn draw_counts(frame: &GpuFrame) -> (u32, u32, MaterialKind) {
@@ -1184,7 +1216,7 @@ fn encode_placement(
     put_u32(bytes, 72, premultiplied as u32);
     put_u32(bytes, 76, srgb as u32);
 }
-fn valid_placement(batch: &GpuDraw) -> bool {
+pub(crate) fn valid_placement(batch: &GpuDraw) -> bool {
     let bounds = batch.bounds;
     let mask = batch.content_mask.bounds;
     [

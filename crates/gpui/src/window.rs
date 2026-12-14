@@ -1358,7 +1358,7 @@ pub struct Window {
     pub(crate) next_frame: Frame,
     gpu_scenes_detached: bool,
     gpu_maintenance_task: Option<Task<()>>,
-    gpu_maintenance: Option<Rc<dyn Fn(bool) -> bool>>,
+    gpu_maintenance: Option<crate::GpuMaintenanceHandle>,
     next_hitbox_id: HitboxId,
     pub(crate) next_tooltip_id: TooltipId,
     pub(crate) tooltip_bounds: Option<TooltipBounds>,
@@ -2422,12 +2422,19 @@ impl Window {
         self.refreshing = true;
     }
 
+    fn poll_gpu_resources(&mut self) -> bool {
+        let visible = self.visibility.is_visible();
+        let Some(maintain) = &self.gpu_maintenance else {
+            return false;
+        };
+        let status = maintain(!visible);
+        if visible && status.redraw {
+            self.refresh();
+        }
+        status.pending
+    }
     fn maintain_gpu_resources(&mut self, cx: &App) {
-        let pending = self
-            .gpu_maintenance
-            .as_ref()
-            .is_some_and(|maintain| maintain(!self.visibility.is_visible()));
-        if !pending {
+        if !self.poll_gpu_resources() {
             self.gpu_maintenance_task.take();
         } else if self.gpu_maintenance_task.is_none() {
             self.gpu_maintenance_task = Some(self.spawn(cx, async move |cx| {
@@ -2437,10 +2444,7 @@ impl Window {
                         .await;
                     let pending = cx
                         .update(|window, _| {
-                            let pending = window
-                                .gpu_maintenance
-                                .as_ref()
-                                .is_some_and(|maintain| maintain(!window.visibility.is_visible()));
+                            let pending = window.poll_gpu_resources();
                             if !pending {
                                 window.gpu_maintenance_task.take();
                             }
@@ -3493,7 +3497,10 @@ impl Window {
         let top = floor_to_device_pixel(bounds.top().0, scale_factor);
         // Outward rounding can give a fractional empty region nonzero area.
         if bounds.is_empty() {
-            return Bounds::new(point(ScaledPixels(left), ScaledPixels(top)), Size::default());
+            return Bounds::new(
+                point(ScaledPixels(left), ScaledPixels(top)),
+                Size::default(),
+            );
         }
         let right = ceil_to_device_pixel(bounds.right().0, scale_factor).max(left);
         let bottom = ceil_to_device_pixel(bounds.bottom().0, scale_factor).max(top);
@@ -9563,6 +9570,23 @@ mod tests {
             .unwrap();
     }
 
+    #[gpui::test]
+    fn gpu_maintenance_refreshes_idle_window_on_completion(cx: &mut TestAppContext) {
+        let handle = cx.add_window(|_, _| EmptyView);
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.draw(cx).clear(cx);
+            assert!(!window.invalidator.is_dirty());
+            window.gpu_maintenance = Some(Rc::new(|_| crate::GpuMaintenance {
+                pending: false,
+                redraw: true,
+            }));
+            window.maintain_gpu_resources(cx);
+            assert!(window.invalidator.is_dirty());
+            assert!(window.gpu_maintenance_task.is_none());
+        })
+        .unwrap();
+    }
+
     #[cfg(not(any(target_os = "macos", target_os = "ios")))]
     #[gpui::test]
     fn gpu_maintenance_drains_hidden_submission_without_requesting_another_frame(
@@ -9583,7 +9607,10 @@ mod tests {
                     .set_gpu_maintenance(Rc::new(move |discard| {
                         polls.set(polls.get() + 1);
                         discarded.set(discard);
-                        pending.get()
+                        crate::GpuMaintenance {
+                            pending: pending.get(),
+                            redraw: false,
+                        }
                     }));
                 window.present(cx);
                 window.present(cx);

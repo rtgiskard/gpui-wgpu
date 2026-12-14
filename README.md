@@ -67,6 +67,31 @@ Zed's baseline; adopted fixes are recorded below. Other platform/support crates 
 revision. Keep all four maintained crates on the same commit and review framework
 types, platform adapters, Rust/shader layouts and resource lifetimes together.
 
+Create a trusted WGSL definition with `GpuProgram::new`. Instances created with
+`GpuProgramState::new(program.clone())` share compiled pipelines per renderer.
+Publish a physical output size and a complete padded uniform block with
+`state.publish(size, bytes)`, then schedule repaint. Pass the state to
+`Window::paint_gpu(bounds, GpuSource::Program(state))` to composite its final
+texture in scene order. Share the state to reuse pixels across placements.
+Use separate states for independent sizes or animation inputs.
+
+Programs compete for the frame budget in scene order. An earlier instance keeps
+its place while waiting for previous GPU work to release storage. When earlier
+submissions temporarily occupy the budget or queue, the visible window requests
+a repaint after completion. Inputs that exceed the frame budget on their own
+need a smaller allocation or a change to the scene.
+
+Each pass clears and writes the next mip of its target using procedural triangle
+strips. Group 0 contains the uniform at binding 0, sampled textures at 1 and 3
+and their linear sampler at 2. Read only completed levels. Output straight-alpha
+RGBA in the target color space. The renderer retains the last submitted result
+until input changes, the program leaves the scene or resources are discarded.
+A renderer admits up to 16 program instances and 64 MiB of declared target and
+uniform data, including replaced resources until GPU completion, separate from
+the built-in material budget. This limit covers declared payloads and excludes
+driver overhead, pipeline storage and staging. Shader code runs on the UI device and must be
+trusted and bounded by the application.
+
 Window-local atlas removal invalidates lookup immediately; the frame-discard
 boundary releases storage only after the sole replayable scene no longer uses it.
 Sprite ABI stays unchanged. A hidden/no-draw window may retain removed tiles until

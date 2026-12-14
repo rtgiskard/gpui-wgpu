@@ -2,6 +2,23 @@ use super::*;
 use gpui::{GpuLimits, GpuPalette, GpuRectangle, GpuRectangleParams};
 
 #[cfg(target_os = "linux")]
+impl MaterialRenderer {
+    fn prepare_test_frame(
+        &mut self,
+        device: &wgpu::Device,
+        batches: &[GpuDraw],
+    ) -> PreparedMaterials {
+        self.tracker.begin_frame(device);
+        self.prepare(
+            device,
+            batches,
+            gpui::size(DevicePixels(8), DevicePixels(8)),
+            None,
+        )
+    }
+}
+
+#[cfg(target_os = "linux")]
 #[test]
 fn mapped_creation_keeps_unwritten_abi_bytes_zero_without_a_second_fill() -> anyhow::Result<()> {
     let (context, _) = crate::WgpuContext::new_headless()?;
@@ -252,16 +269,7 @@ fn fixed_rectangle_encoder_writes_little_endian_and_zero_padding() {
 }
 
 #[cfg(target_os = "linux")]
-#[test]
-fn rectangle_retirement_charges_unsubmitted_and_inflight_allocations() -> anyhow::Result<()> {
-    let (context, format) = crate::WgpuContext::new_headless()?;
-    let mut renderer = MaterialRenderer::new(
-        &context.device,
-        format,
-        wgpu::CompositeAlphaMode::Opaque,
-        1,
-        context.adapter.get_downlevel_capabilities().flags,
-    );
+fn rectangle_batch() -> anyhow::Result<GpuDraw> {
     let frame = GpuFrame::rectangles(
         &[GpuRectangle {
             bounds: [0.0, 0.0, 1.0, 1.0],
@@ -285,22 +293,32 @@ fn rectangle_retirement_charges_unsubmitted_and_inflight_allocations() -> anyhow
             height: 8.0.into(),
         },
     };
-    let batch = GpuDraw {
+    Ok(GpuDraw {
         order: 0,
         bounds,
         content_mask: gpui::ContentMask { bounds },
         opacity: 1.0,
         scale_factor: 1.0,
-        source: GpuSource::Fixed(frame.clone()),
-    };
-    let size = Size {
-        width: DevicePixels(8),
-        height: DevicePixels(8),
-    };
+        source: GpuSource::Fixed(frame),
+    })
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn rectangle_retirement_charges_unsubmitted_and_inflight_allocations() -> anyhow::Result<()> {
+    let (context, format) = crate::WgpuContext::new_headless()?;
+    let mut renderer = MaterialRenderer::new(
+        Default::default(),
+        format,
+        wgpu::CompositeAlphaMode::Opaque,
+        1,
+        context.adapter.get_downlevel_capabilities().flags,
+    );
+    let batch = rectangle_batch()?;
     renderer.allocation_limit = 3 * INITIALIZATION_COPIES as usize;
     renderer.byte_limit =
         (RECTANGLE_STRIDE + PALETTE_STRIDE + PLACEMENT_SIZE) * INITIALIZATION_COPIES;
-    let prepared = renderer.prepare(&context.device, &[batch.clone(), batch.clone()], size, None);
+    let prepared = renderer.prepare_test_frame(&context.device, &[batch.clone(), batch.clone()]);
     assert_eq!(prepared.draws.len(), 1);
     assert_eq!(renderer.pipeline_counts, [1, 0, 0, 0, 0]);
     assert_eq!(
@@ -313,23 +331,22 @@ fn rectangle_retirement_charges_unsubmitted_and_inflight_allocations() -> anyhow
         MAX_DRAWS
     );
     renderer.allocation_limit = MAX_ALLOCATIONS;
-    assert!(renderer.preparing);
+    assert!(renderer.tracker.preparing());
     let charged = renderer.bytes;
     assert!(charged > PLACEMENT_SIZE);
     renderer.byte_limit = charged;
     assert!(
-        !renderer.can_allocate(1, 1),
+        !renderer.admit(1, 1, &mut None),
         "unsubmitted allocations remain charged"
     );
     drop(prepared);
     // Deterministic delayed-completion case: advance the submission watermark
     // without issuing a callback. No timing assumptions about the test adapter.
-    renderer.preparing = false;
-    renderer.submitted = MAX_PENDING_SUBMISSIONS;
+    renderer.tracker.saturate();
     renderer.byte_limit = MAX_BYTES;
     assert!(
         renderer
-            .prepare(&context.device, &[batch], size, None)
+            .prepare_test_frame(&context.device, &[batch])
             .draws
             .is_empty()
     );
@@ -337,7 +354,6 @@ fn rectangle_retirement_charges_unsubmitted_and_inflight_allocations() -> anyhow
         renderer.upload_count, 1,
         "flight pressure cannot enqueue more uploads or callbacks"
     );
-    drop(frame);
     assert_eq!(
         renderer
             .uploads
@@ -352,7 +368,8 @@ fn rectangle_retirement_charges_unsubmitted_and_inflight_allocations() -> anyhow
         renderer.bytes, charged,
         "dropping CPU owners cannot free pending storage"
     );
-    assert!(renderer.maintain(&context.device, true));
+    renderer.maintain(renderer.tracker.poll(&context.device), true);
+    assert!(renderer.tracker.pending());
     assert_eq!(
         renderer.bytes, charged,
         "maintenance cannot release unfinished work"
@@ -363,15 +380,14 @@ fn rectangle_retirement_charges_unsubmitted_and_inflight_allocations() -> anyhow
         submission_index: Some(submission),
         timeout: Some(std::time::Duration::from_secs(30)),
     })?;
-    renderer
-        .completed
-        .store(MAX_PENDING_SUBMISSIONS, Ordering::Release);
-    assert!(!renderer.maintain(&context.device, true));
+    renderer.tracker.complete_all();
+    renderer.maintain(renderer.tracker.poll(&context.device), true);
+    assert!(!renderer.tracker.pending());
     assert_eq!(renderer.bytes, 0);
     assert!(renderer.uploads.is_empty());
     assert!(renderer.placements.is_empty());
     assert!(renderer.palettes.is_empty());
-    let completion = Arc::downgrade(&renderer.completed);
+    let completion = renderer.tracker.completion_handle();
     drop(renderer);
     assert!(
         completion.upgrade().is_none(),
@@ -382,11 +398,136 @@ fn rectangle_retirement_charges_unsubmitted_and_inflight_allocations() -> anyhow
 
 #[cfg(target_os = "linux")]
 #[test]
+fn material_pressure_redraws_only_when_retirement_can_admit_the_draw() -> anyhow::Result<()> {
+    let (context, format) = crate::WgpuContext::new_headless()?;
+    let device = &context.device;
+    let mut renderer = MaterialRenderer::new(
+        Default::default(),
+        format,
+        wgpu::CompositeAlphaMode::Opaque,
+        1,
+        context.adapter.get_downlevel_capabilities().flags,
+    );
+    let original = [rectangle_batch()?];
+    let replacement = [rectangle_batch()?];
+    let bytes = (RECTANGLE_STRIDE + PALETTE_STRIDE + PLACEMENT_SIZE) * INITIALIZATION_COPIES;
+    let allocations = 3 * INITIALIZATION_COPIES as usize;
+    for (batch, byte_limit, allocation_limit, retry) in [
+        (&original, bytes, MAX_ALLOCATIONS, true),
+        (&original, bytes - 1, MAX_ALLOCATIONS, false),
+        (&replacement, bytes, MAX_ALLOCATIONS, true),
+        (&replacement, bytes - 1, MAX_ALLOCATIONS, false),
+        (&replacement, MAX_BYTES, allocations, true),
+        (&replacement, MAX_BYTES, allocations - 1, false),
+    ] {
+        renderer.byte_limit = MAX_BYTES;
+        renderer.allocation_limit = MAX_ALLOCATIONS;
+        assert_eq!(
+            renderer.prepare_test_frame(device, &original).draws.len(),
+            1
+        );
+        renderer
+            .tracker
+            .hold_completion(Some(renderer.tracker.observed()));
+        context.queue.submit(std::iter::empty());
+        renderer.tracker.submit(&context.queue);
+        renderer.tracker.complete_all();
+
+        renderer.byte_limit = byte_limit;
+        renderer.allocation_limit = allocation_limit;
+        assert!(renderer.prepare_test_frame(device, batch).draws.is_empty());
+        assert!(!renderer.tracker.take_redraw(false));
+        renderer.tracker.hold_completion(None);
+        renderer.maintain(renderer.tracker.poll(device), false);
+        assert_eq!(renderer.tracker.take_redraw(false), retry);
+        assert!(!renderer.tracker.take_redraw(false));
+        assert_eq!(
+            renderer.prepare_test_frame(device, batch).draws.len(),
+            usize::from(retry)
+        );
+        context.queue.submit(std::iter::empty());
+        renderer.tracker.submit(&context.queue);
+        renderer.tracker.complete_all();
+    }
+
+    // Both earlier placement slabs must retire before another one fits.
+    renderer.allocation_limit = MAX_ALLOCATIONS;
+    renderer
+        .tracker
+        .hold_completion(Some(renderer.tracker.submitted()));
+    for _ in 0..2 {
+        assert_eq!(
+            renderer.prepare_test_frame(device, &original).draws.len(),
+            1
+        );
+        context.queue.submit(std::iter::empty());
+        renderer.tracker.submit(&context.queue);
+    }
+    renderer.tracker.complete_all();
+    renderer.byte_limit = bytes;
+    assert!(
+        renderer
+            .prepare_test_frame(device, &original)
+            .draws
+            .is_empty()
+    );
+    renderer
+        .tracker
+        .hold_completion(Some(renderer.tracker.submitted() - 1));
+    renderer.maintain(renderer.tracker.poll(device), false);
+    assert!(!renderer.tracker.take_redraw(false));
+    renderer.tracker.hold_completion(None);
+    renderer.maintain(renderer.tracker.poll(device), false);
+    assert!(renderer.tracker.take_redraw(false));
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn partial_material_frame_waits_for_its_own_placement_before_retry() -> anyhow::Result<()> {
+    let (context, format) = crate::WgpuContext::new_headless()?;
+    let device = &context.device;
+    let mut renderer = MaterialRenderer::new(
+        Default::default(),
+        format,
+        wgpu::CompositeAlphaMode::Opaque,
+        1,
+        context.adapter.get_downlevel_capabilities().flags,
+    );
+    let batch = rectangle_batch()?;
+    let draws = [batch.clone(), batch];
+    let stride = PLACEMENT_SIZE.next_multiple_of(u64::from(
+        device.limits().min_uniform_buffer_offset_alignment,
+    ));
+    renderer.byte_limit =
+        (RECTANGLE_STRIDE + PALETTE_STRIDE + stride + PLACEMENT_SIZE) * INITIALIZATION_COPIES;
+    let tracker = renderer.tracker.clone();
+    tracker.hold_completion(Some(0));
+    for scene in [&draws[..1], &draws[..]] {
+        assert_eq!(renderer.prepare_test_frame(device, scene).draws.len(), 1);
+        context.queue.submit(std::iter::empty());
+        tracker.submit(&context.queue);
+    }
+    tracker.complete_all();
+    tracker.hold_completion(Some(1));
+    renderer.maintain(tracker.poll(device), false);
+    assert!(!tracker.take_redraw(false));
+    tracker.hold_completion(None);
+    renderer.maintain(tracker.poll(device), false);
+    assert!(tracker.take_redraw(false));
+    assert_eq!(renderer.prepare_test_frame(device, &draws).draws.len(), 2);
+    context.queue.submit(std::iter::empty());
+    tracker.submit(&context.queue);
+    assert!(!tracker.take_redraw(false));
+    Ok(())
+}
+#[cfg(target_os = "linux")]
+#[test]
 fn pipelines_follow_admitted_variants_and_reuse_on_replay() -> anyhow::Result<()> {
     let (context, format) = crate::WgpuContext::new_headless()?;
     let device = &context.device;
     let mut renderer = MaterialRenderer::new(
-        device,
+        Default::default(),
         format,
         wgpu::CompositeAlphaMode::Opaque,
         1,
@@ -440,11 +581,7 @@ fn pipelines_follow_admitted_variants_and_reuse_on_replay() -> anyhow::Result<()
         source: GpuSource::Fixed(path),
         ..field_batch.clone()
     };
-    let size = Size {
-        width: DevicePixels(8),
-        height: DevicePixels(8),
-    };
-    assert!(renderer.prepare(device, &[], size, None).draws.is_empty());
+    assert!(renderer.prepare_test_frame(device, &[]).draws.is_empty());
     let cleared = GpuDraw {
         source: GpuSource::Dynamic(state),
         ..field_batch.clone()
@@ -455,7 +592,7 @@ fn pipelines_follow_admitted_variants_and_reuse_on_replay() -> anyhow::Result<()
     };
     assert!(
         renderer
-            .prepare(device, &[cleared, empty], size, None)
+            .prepare_test_frame(device, &[cleared, empty])
             .draws
             .is_empty()
     );
@@ -466,19 +603,14 @@ fn pipelines_follow_admitted_variants_and_reuse_on_replay() -> anyhow::Result<()
     };
     assert!(
         renderer
-            .prepare(device, &[invalid], size, None)
+            .prepare_test_frame(device, &[invalid])
             .draws
             .is_empty()
     );
     renderer.byte_limit = 0;
     assert!(
         renderer
-            .prepare(
-                device,
-                &[field_batch.clone(), path_batch.clone()],
-                size,
-                None
-            )
+            .prepare_test_frame(device, &[field_batch.clone(), path_batch.clone()])
             .draws
             .is_empty()
     );
@@ -487,7 +619,7 @@ fn pipelines_follow_admitted_variants_and_reuse_on_replay() -> anyhow::Result<()
     renderer.byte_limit = MAX_BYTES;
     assert_eq!(
         renderer
-            .prepare(device, &[path_batch.clone()], size, None)
+            .prepare_test_frame(device, std::slice::from_ref(&path_batch))
             .draws
             .len(),
         1
@@ -498,32 +630,32 @@ fn pipelines_follow_admitted_variants_and_reuse_on_replay() -> anyhow::Result<()
         "path demand must not compile ordinary pipeline"
     );
     context.queue.submit(std::iter::empty());
-    renderer.submitted(&context.queue);
+    renderer.tracker.submit(&context.queue);
     // A rejected ordinary record cannot affect the already usable path variant.
     renderer.byte_limit = 0;
     assert!(
         renderer
-            .prepare(device, &[field_batch.clone()], size, None)
+            .prepare_test_frame(device, std::slice::from_ref(&field_batch))
             .draws
             .is_empty()
     );
     assert_eq!(renderer.pipeline_counts, [0, 0, 1, 0, 0]);
     renderer.byte_limit = MAX_BYTES;
     let both = [path_batch, field_batch];
-    assert_eq!(renderer.prepare(device, &both, size, None).draws.len(), 2);
+    assert_eq!(renderer.prepare_test_frame(device, &both).draws.len(), 2);
     assert_eq!(renderer.pipeline_counts, [0, 1, 1, 0, 0]);
     context.queue.submit(std::iter::empty());
-    renderer.submitted(&context.queue);
-    assert_eq!(renderer.prepare(device, &both, size, None).draws.len(), 2);
+    renderer.tracker.submit(&context.queue);
+    assert_eq!(renderer.prepare_test_frame(device, &both).draws.len(), 2);
     assert_eq!(
         renderer.pipeline_counts,
         [0, 1, 1, 0, 0],
         "replay must reuse both variants"
     );
     context.queue.submit(std::iter::empty());
-    renderer.submitted(&context.queue);
+    renderer.tracker.submit(&context.queue);
     renderer.set_downlevel_flags(wgpu::DownlevelFlags::empty());
-    assert!(renderer.prepare(device, &both, size, None).draws.is_empty());
+    assert!(renderer.prepare_test_frame(device, &both).draws.is_empty());
     assert_eq!(
         renderer.pipeline_counts,
         [0, 1, 1, 0, 0],
@@ -720,7 +852,7 @@ fn waveform_encoder_keeps_numerical_payload_independent_of_placement() -> anyhow
 fn waveform_uploads_are_lazy_budgeted_weak_and_completion_retired() -> anyhow::Result<()> {
     let (context, format) = crate::WgpuContext::new_headless()?;
     let mut renderer = MaterialRenderer::new(
-        &context.device,
+        Default::default(),
         format,
         wgpu::CompositeAlphaMode::Opaque,
         1,
@@ -748,20 +880,19 @@ fn waveform_uploads_are_lazy_budgeted_weak_and_completion_retired() -> anyhow::R
         scale_factor: 1.0,
         source: GpuSource::Fixed(frame.clone()),
     };
-    let size = gpui::size(DevicePixels(8), DevicePixels(8));
     let charge =
         (2 * WAVEFORM_STRIDE + 2 * PALETTE_STRIDE + PLACEMENT_SIZE) * INITIALIZATION_COPIES;
     renderer.byte_limit = charge - 1;
     assert!(
         renderer
-            .prepare(&context.device, &[batch.clone()], size, None)
+            .prepare_test_frame(&context.device, std::slice::from_ref(&batch))
             .draws
             .is_empty()
     );
     assert_eq!(renderer.pipeline_counts, [0; 5]);
     assert_eq!(renderer.bytes, 0);
     renderer.byte_limit = charge;
-    let prepared = renderer.prepare(&context.device, &[batch.clone()], size, None);
+    let prepared = renderer.prepare_test_frame(&context.device, std::slice::from_ref(&batch));
     assert_eq!(prepared.draws.len(), 1);
     assert_eq!(renderer.pipeline_counts, [0, 0, 0, 0, 1]);
     assert_eq!(renderer.bytes, charge);
@@ -776,16 +907,17 @@ fn waveform_uploads_are_lazy_budgeted_weak_and_completion_retired() -> anyhow::R
     drop(batch);
     drop(frame);
     assert!(weak.upgrade().is_none());
-    assert!(renderer.preparing);
-    assert!(!renderer.can_allocate(1, 1));
+    assert!(renderer.tracker.preparing());
+    assert!(!renderer.admit(1, 1, &mut None));
     assert_eq!(renderer.bytes, charge, "unsubmitted storage stays charged");
     let submission = context.queue.submit(std::iter::empty());
-    renderer.submitted(&context.queue);
+    renderer.tracker.submit(&context.queue);
     context.device.poll(wgpu::PollType::Wait {
         submission_index: Some(submission),
         timeout: Some(std::time::Duration::from_secs(30)),
     })?;
-    assert!(!renderer.maintain(&context.device, true));
+    renderer.maintain(renderer.tracker.poll(&context.device), true);
+    assert!(!renderer.tracker.pending());
     assert_eq!(renderer.bytes, 0);
     assert!(renderer.uploads.is_empty());
     assert!(renderer.palettes.is_empty());

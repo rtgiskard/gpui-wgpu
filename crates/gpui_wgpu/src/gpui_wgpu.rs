@@ -2,7 +2,9 @@ mod cosmic_text_system;
 #[cfg(target_os = "linux")]
 mod fontconfig;
 mod gpu_material;
+mod gpu_program;
 mod image_preblur;
+mod submission;
 mod wgpu_atlas;
 mod wgpu_context;
 mod wgpu_renderer;

@@ -1,6 +1,4 @@
-//! Bounded, immutable GPU publications for rectangles, scalar fields, paths, segments and waveforms.
-//!
-//! These are closed geometry/material schemas, not an arbitrary shader interface.
+//! Bounded GPU publications for built-in materials and trusted procedural shaders.
 //! Publication owns no device resources and does not schedule a window repaint.
 
 #[cfg(not(target_os = "macos"))]
@@ -12,6 +10,9 @@ use std::sync::{
     Arc,
     atomic::{AtomicU64, Ordering},
 };
+
+mod program;
+pub use program::*;
 
 static NEXT_FRAME_ID: AtomicU64 = AtomicU64::new(1);
 static NEXT_PALETTE_ID: AtomicU64 = AtomicU64::new(1);
@@ -861,6 +862,8 @@ pub enum GpuSource {
     Fixed(Arc<GpuFrame>),
     /// Resolve the latest complete publication once per rendered frame.
     Dynamic(Arc<GpuState>),
+    /// Resolve the latest program input once and sample its native texture.
+    Program(Arc<GpuProgramState>),
 }
 
 /// Content-independent placement captured by the scene.
@@ -894,7 +897,9 @@ impl GpuDraw {
                 // An ordinary field can become columns without repainting this scene.
                 self.column_visible_bounds(1.0)
             }
-            GpuSource::Dynamic(_) => self.bounds.intersect(&self.content_mask.bounds),
+            GpuSource::Dynamic(_) | GpuSource::Program(_) => {
+                self.bounds.intersect(&self.content_mask.bounds)
+            }
         }
     }
 

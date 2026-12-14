@@ -545,9 +545,16 @@ impl WgpuContext {
                 .using_alignment(adapter.limits())
         };
         #[cfg(not(target_family = "wasm"))]
-        let required_limits = wgpu::Limits::downlevel_defaults()
-            .using_resolution(adapter.limits())
-            .using_alignment(adapter.limits());
+        let required_limits = wgpu::Limits {
+            // Request only the supported portion of the program uniform range.
+            max_uniform_buffer_binding_size: adapter
+                .limits()
+                .max_uniform_buffer_binding_size
+                .min(65536),
+            ..wgpu::Limits::downlevel_defaults()
+                .using_resolution(adapter.limits())
+                .using_alignment(adapter.limits())
+        };
 
         let (device, queue) = adapter
             .request_device(&wgpu::DeviceDescriptor {
