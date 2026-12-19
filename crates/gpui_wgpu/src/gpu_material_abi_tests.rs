@@ -19,6 +19,19 @@ impl MaterialRenderer {
 }
 
 #[cfg(target_os = "linux")]
+fn submit_test_barrier(context: &crate::WgpuContext) -> wgpu::SubmissionIndex {
+    let encoder = context
+        .device
+        .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("material ABI test barrier"),
+        });
+    context
+        .queue
+        .submit([encoder.finish()])
+        .expect("test barrier submission should start")
+}
+
+#[cfg(target_os = "linux")]
 #[test]
 fn mapped_creation_keeps_unwritten_abi_bytes_zero_without_a_second_fill() -> anyhow::Result<()> {
     let (context, _) = crate::WgpuContext::new_headless()?;
@@ -29,7 +42,7 @@ fn mapped_creation_keeps_unwritten_abi_bytes_zero_without_a_second_fill() -> any
         "material initialization regression",
         |bytes| put_u32(bytes, 4, 0x1234_5678),
     )?;
-    let submission = context.queue.submit(std::iter::empty());
+    let submission = submit_test_barrier(&context);
     let (sender, receiver) = std::sync::mpsc::channel();
     buffer
         .slice(..)
@@ -37,7 +50,7 @@ fn mapped_creation_keeps_unwritten_abi_bytes_zero_without_a_second_fill() -> any
             sender.send(result).unwrap();
         });
     context.device.poll(wgpu::PollType::Wait {
-        submission_index: submission,
+        submission_index: Some(submission),
         timeout: Some(std::time::Duration::from_secs(30)),
     })?;
     receiver.recv_timeout(std::time::Duration::from_secs(30))??;
@@ -375,9 +388,9 @@ fn rectangle_retirement_charges_unsubmitted_and_inflight_allocations() -> anyhow
         "maintenance cannot release unfinished work"
     );
     // Flush real mapped initialization before simulating completion delivery.
-    let submission = context.queue.submit(std::iter::empty());
+    let submission = submit_test_barrier(&context);
     context.device.poll(wgpu::PollType::Wait {
-        submission_index: submission,
+        submission_index: Some(submission),
         timeout: Some(std::time::Duration::from_secs(30)),
     })?;
     renderer.tracker.complete_all();
@@ -910,10 +923,10 @@ fn waveform_uploads_are_lazy_budgeted_weak_and_completion_retired() -> anyhow::R
     assert!(renderer.tracker.preparing());
     assert!(!renderer.admit(1, 1, &mut None));
     assert_eq!(renderer.bytes, charge, "unsubmitted storage stays charged");
-    let submission = context.queue.submit(std::iter::empty());
+    let submission = submit_test_barrier(&context);
     renderer.tracker.submit(&context.queue);
     context.device.poll(wgpu::PollType::Wait {
-        submission_index: submission,
+        submission_index: Some(submission),
         timeout: Some(std::time::Duration::from_secs(30)),
     })?;
     renderer.maintain(renderer.tracker.poll(&context.device), true);

@@ -3,7 +3,7 @@ mod cg_water;
 #[path = "scene_filters.rs"]
 mod scene_filters;
 use crate::gpu_material::{MaterialRenderer, PreparedMaterials};
-use crate::{CompositorGpuHint, DeviceErrorState, WgpuAtlas, WgpuContext};
+use crate::{CompositorGpuHint, DeviceErrorState, WgpuAtlas, WgpuBackend, WgpuContext};
 use anyhow::{Context as _, Result};
 use bytemuck::{Pod, Zeroable};
 use collections::FxHashMap;
@@ -341,6 +341,7 @@ struct WgpuRendererCore {
     adapter_info: wgpu::AdapterInfo,
     target_format: wgpu::TextureFormat,
     max_texture_size: u32,
+    backend: WgpuBackend,
     #[cfg(any(test, feature = "bench-support", feature = "test-support"))]
     msaa_allocations: u64,
     #[cfg(any(test, feature = "bench-support", feature = "test-support"))]
@@ -1106,13 +1107,17 @@ impl WgpuRenderer {
         let Some(core) = self.core_mut() else {
             return;
         };
+        let backend = core.backend;
         let resources = &mut core.resources;
 
-        // Wait for any in-flight GPU work to complete before destroying textures
-        if let Err(e) = resources.device.poll(wgpu::PollType::Wait {
-            submission_index: None,
-            timeout: None,
-        }) {
+        // Browser WebGPU does not support synchronous polling. Native backends need
+        // to finish in-flight work before submitted surface attachments are released.
+        if !matches!(backend, WgpuBackend::BrowserWebGpu)
+            && let Err(e) = resources.device.poll(wgpu::PollType::Wait {
+                submission_index: None,
+                timeout: None,
+            })
+        {
             warn!("Failed to poll device during resize: {e:?}");
         }
 
@@ -1521,6 +1526,7 @@ impl WgpuRendererCore {
             adapter_info: context.adapter.get_info(),
             target_format,
             max_texture_size,
+            backend: context.backend(),
         }
     }
 
@@ -2175,9 +2181,13 @@ impl WgpuRendererCore {
         }
 
         self.atlas.before_submit();
-        self.resources()
+        let submission = self
+            .resources()
             .queue
             .submit(std::iter::once(encoder.finish()));
+        if submission.is_none() && !matches!(self.backend, WgpuBackend::BrowserWebGpu) {
+            anyhow::bail!("frame submission did not start");
+        }
         self.resources.programs.borrow_mut().submitted();
         self.resources.tracker.submit(&self.resources.queue);
         self.maintain_instance_data_capacity(instance_offset, frame_start_capacity);
