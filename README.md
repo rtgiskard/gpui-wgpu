@@ -144,7 +144,7 @@ Last scanned Zed revision: `ea378e1a69fad0984c8507b5dfa1f3e126348d6c`
 | `9790dd1aee86` | Upgraded Taffy to 0.16.1 and removed obsolete layout features |
 | `7cf61283a2e8` | Upgraded async-task to 4.8.0; removed the temporary Git patch |
 | `283998a867da` | WGPU/Naga 31.0.1 deferred; local WGPU fixes and renderer contracts require a separate migration |
-| `b918b8eb8585` | Wayland IME range support deferred; requires the corresponding local IME API migration |
+| `b918b8eb8585` | Backported Wayland IME preedit range conversion and selected-range propagation |
 | `8cfe0494c9c6` | Image byte limits reviewed; deferred to a separate resource-boundary change |
 | `2529740084` | Arena ownership isolation, retaining local nested-draw reclamation |
 | `e4a3732b94` | Cache-only line-wrapper pooling, retaining checkout-safe reclamation |
