@@ -58,7 +58,7 @@
 "version" = "1.0.86"
 
 ["dependencies"."async-task"]
-"version" = "4.7"
+"version" = "4.8.0"
 
 ["dependencies"."backtrace"]
 "version" = "0.3"
@@ -212,9 +212,9 @@
 "rev" = "df48a139ce9c292738b523252c12f044697e673f"
 
 ["dependencies"."taffy"]
-"version" = "=0.15.0"
+"version" = "=0.16.1"
 "default-features" = false
-"features" = ["std", "taffy_tree", "flexbox", "grid", "block_layout", "float_layout", "content_size"]
+"features" = ["std", "taffy_tree", "flexbox", "grid", "block_layout"]
 
 ["dependencies"."thiserror"]
 "version" = "2.0.12"

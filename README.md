@@ -133,12 +133,19 @@ baseline: platform and support API migrations require a separate coordinated upd
 
 ### Reviewed upstream changes
 
-Last scanned Zed revision: `053d91cb14b5fd138f221ec02bd76efb15e7b2af`
-(2026-11-16). The support-crate baseline remains
+Last scanned Zed revision: `ea378e1a69fad0984c8507b5dfa1f3e126348d6c`
+(2026-12-19). The support-crate baseline remains
 `df48a139ce9c292738b523252c12f044697e673f`.
 
 | Upstream commits | Disposition |
 | --- | --- |
+| `7bd9ab53a1de` | Backported OOM error-scope handling during surface configuration |
+| `20c548677bb9` | Backported Wayland layer-shell requested-size and drawable-size separation |
+| `9790dd1aee86` | Upgraded Taffy to 0.16.1 and removed obsolete layout features |
+| `7cf61283a2e8` | Upgraded async-task to 4.8.0; removed the temporary Git patch |
+| `283998a867da` | WGPU/Naga 31.0.1 deferred; local WGPU fixes and renderer contracts require a separate migration |
+| `b918b8eb8585` | Wayland IME range support deferred; requires the corresponding local IME API migration |
+| `8cfe0494c9c6` | Image byte limits reviewed; deferred to a separate resource-boundary change |
 | `2529740084` | Arena ownership isolation, retaining local nested-draw reclamation |
 | `e4a3732b94` | Cache-only line-wrapper pooling, retaining checkout-safe reclamation |
 | `8fa085e397` | Inherited-opacity cache invalidation and paint-time correction |
