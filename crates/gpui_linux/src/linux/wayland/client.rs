@@ -2349,9 +2349,9 @@ fn utf8_byte_range_to_utf16_range(
     if begin > end {
         return None;
     }
-    let start_utf16 = text.get(..begin)?.encode_utf16().count();
-    let end_utf16 = text.get(..end)?.encode_utf16().count();
-    Some(start_utf16..end_utf16)
+    let prefix_utf16 = text.get(..begin)?.encode_utf16().count();
+    let selected_utf16 = text.get(begin..end)?.encode_utf16().count();
+    Some(prefix_utf16..prefix_utf16 + selected_utf16)
 }
 
 fn linux_button_to_gpui(button: u32) -> Option<MouseButton> {
