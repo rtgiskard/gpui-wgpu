@@ -37,7 +37,7 @@ fn mapped_creation_keeps_unwritten_abi_bytes_zero_without_a_second_fill() -> any
             sender.send(result).unwrap();
         });
     context.device.poll(wgpu::PollType::Wait {
-        submission_index: Some(submission),
+        submission_index: submission,
         timeout: Some(std::time::Duration::from_secs(30)),
     })?;
     receiver.recv_timeout(std::time::Duration::from_secs(30))??;
@@ -377,7 +377,7 @@ fn rectangle_retirement_charges_unsubmitted_and_inflight_allocations() -> anyhow
     // Flush real mapped initialization before simulating completion delivery.
     let submission = context.queue.submit(std::iter::empty());
     context.device.poll(wgpu::PollType::Wait {
-        submission_index: Some(submission),
+        submission_index: submission,
         timeout: Some(std::time::Duration::from_secs(30)),
     })?;
     renderer.tracker.complete_all();
@@ -913,7 +913,7 @@ fn waveform_uploads_are_lazy_budgeted_weak_and_completion_retired() -> anyhow::R
     let submission = context.queue.submit(std::iter::empty());
     renderer.tracker.submit(&context.queue);
     context.device.poll(wgpu::PollType::Wait {
-        submission_index: Some(submission),
+        submission_index: submission,
         timeout: Some(std::time::Duration::from_secs(30)),
     })?;
     renderer.maintain(renderer.tracker.poll(&context.device), true);

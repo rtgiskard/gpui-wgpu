@@ -220,6 +220,7 @@ impl ResidentProgram {
                     format: format(spec.format),
                     usage: TextureUsages::TEXTURE_BINDING | TextureUsages::RENDER_ATTACHMENT,
                     view_formats: &[],
+                    texture_binding_view_dimension: None,
                 })
             })
             .collect();

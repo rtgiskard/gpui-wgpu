@@ -143,7 +143,7 @@ Last scanned Zed revision: `ea378e1a69fad0984c8507b5dfa1f3e126348d6c`
 | `20c548677bb9` | Backported Wayland layer-shell requested-size and drawable-size separation |
 | `9790dd1aee86` | Upgraded Taffy to 0.16.1 and removed obsolete layout features |
 | `7cf61283a2e8` | Upgraded async-task to 4.8.0; removed the temporary Git patch |
-| `283998a867da` | WGPU/Naga 31.0.1 deferred; local WGPU fixes and renderer contracts require a separate migration |
+| `283998a867da` | Migrated WGPU/Naga to 31.0.1; retained local renderer submission and resource-retirement contracts |
 | `b918b8eb8585` | Backported Wayland IME preedit range conversion and selected-range propagation |
 | `8cfe0494c9c6` | Image byte limits reviewed; deferred to a separate resource-boundary change |
 | `2529740084` | Arena ownership isolation, retaining local nested-draw reclamation |
@@ -215,9 +215,9 @@ are Vulkan descriptor-pool recovery (`573944a9712a`) and upload barrier coalesci
 (`2edafa5240fd`). Do not advance the pin mechanically: `a979c33dcd6d` changes
 `Queue::submit` to return `Option<SubmissionIndex>`, and buffer mapping changes
 include `f4455f178d83`. Submission completion/resource retirement and readback
-must migrate together, with Naga kept on the same revision. The free-chunk
+were migrated together, with Naga kept at the matching 31.0.1 release. The free-chunk
 discard API (`c0c938bb0bd6`) is not a direct local improvement: the maintained
-renderer does not use WGPU's StagingBelt. No WGPU dependency update was adopted.
+renderer does not use WGPU's StagingBelt. The current WGPU migration is recorded above.
 
 The WGPU migration changes presentation and mapped-buffer APIs, including local
 material uploads and readback. Consumers must update their lockfile when adopting
@@ -225,7 +225,7 @@ this patch set. `Window::text_system()` now returns `&Rc<WindowTextSystem>`;
 consumers explicitly storing that handle must use Rc and keep it on the UI thread.
 The unused hash-layout APIs have been removed. Font-generation invalidation and
 ordinary/wrapped double-frame cache reclamation remain in place. Platform/input/
-scheduler migrations and hot reload are deferred. Taffy is pinned to 0.15.0;
+scheduler migrations and hot reload are deferred. Taffy is pinned to 0.16.1;
 layout consumers should verify grid/flex sizing and measured content when updating.
 
 SVG parsing and rasterization use usvg/resvg 0.50. Font coverage checks use the

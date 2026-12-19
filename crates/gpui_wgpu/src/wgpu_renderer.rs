@@ -727,6 +727,7 @@ impl WgpuRendererCore {
             format: wgpu::TextureFormat::Rgba32Uint,
             usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
             view_formats: &[],
+            texture_binding_view_dimension: None,
         });
         let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
         let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
@@ -1043,6 +1044,7 @@ impl WgpuRendererCore {
             format,
             usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
             view_formats: &[],
+            texture_binding_view_dimension: None,
         });
         let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
         (texture, view)
@@ -1071,6 +1073,7 @@ impl WgpuRendererCore {
             format,
             usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
             view_formats: &[],
+            texture_binding_view_dimension: None,
         });
         let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
         Some((texture, view))
@@ -1696,7 +1699,7 @@ impl WgpuRendererCore {
         size: Size<DevicePixels>,
         premultiplied_alpha: bool,
         clear_color: wgpu::Color,
-    ) -> Result<wgpu::SubmissionIndex> {
+    ) -> Result<()> {
         self.register_gpu_maintenance(scene);
         anyhow::ensure!(
             size.width.0 > 0 && size.height.0 > 0,
@@ -1756,7 +1759,7 @@ impl WgpuRendererCore {
         frame_view: &wgpu::TextureView,
         size: Size<DevicePixels>,
         clear_color: wgpu::Color,
-    ) -> Result<wgpu::SubmissionIndex> {
+    ) -> Result<()> {
         let mut filters = self.resources.scene_filters.take();
         let result = self.record_frame_inner(scene, frame_view, size, clear_color, &mut filters);
         self.resources.scene_filters = filters;
@@ -1783,7 +1786,7 @@ impl WgpuRendererCore {
         size: Size<DevicePixels>,
         clear_color: wgpu::Color,
         filters: &mut Option<SceneFilters>,
-    ) -> Result<wgpu::SubmissionIndex> {
+    ) -> Result<()> {
         let preparation =
             ScenePreparation::scan(scene, size, &self.resources.device, self.target_format)?;
         if preparation.has_filters {
@@ -2172,8 +2175,7 @@ impl WgpuRendererCore {
         }
 
         self.atlas.before_submit();
-        let submission = self
-            .resources()
+        self.resources()
             .queue
             .submit(std::iter::once(encoder.finish()));
         self.resources.programs.borrow_mut().submitted();
@@ -2209,7 +2211,7 @@ impl WgpuRendererCore {
             &mut self.low_native_raster_frames,
             &mut self.low_native_raster_peak,
         );
-        Ok(submission)
+        Ok(())
     }
 
     fn write_instances(
@@ -3270,6 +3272,7 @@ impl WgpuHeadlessRenderer {
                 format: self.core.target_format,
                 usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
                 view_formats: &[],
+                texture_binding_view_dimension: None,
             });
         let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
         self.render_target = Some(HeadlessRenderTarget { texture, view });
@@ -3379,7 +3382,8 @@ impl WgpuHeadlessRenderer {
             .core
             .resources
             .queue
-            .submit(std::iter::once(encoder.finish()));
+            .submit(std::iter::once(encoder.finish()))
+            .ok_or_else(|| anyhow::anyhow!("headless readback submission did not start"))?;
         let (sender, receiver) = std::sync::mpsc::channel();
         readback_buffer
             .slice(..)

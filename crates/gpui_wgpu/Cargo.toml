@@ -99,9 +99,7 @@
 ["target"."cfg(any(target_os = \"linux\", target_os = \"freebsd\"))"."dependencies"]
 
 ["target"."cfg(any(target_os = \"linux\", target_os = \"freebsd\"))"."dependencies"."wgpu"]
-# Retains the Vulkan surface-drop fix (wgpu#10230) and WebGL resize fix (wgpu#10348).
-"git" = "https://github.com/gfx-rs/wgpu"
-"rev" = "cddb2f5d80dc0009b2ef6767635140cacf90a007"
+"version" = "31.0.1"
 "default-features" = false
 "features" = ["std", "metal", "gles", "vulkan", "wgsl", "webgpu"]
 
@@ -110,8 +108,7 @@
 ["target"."cfg(not(any(target_os = \"linux\", target_os = \"freebsd\")))"."dependencies"]
 
 ["target"."cfg(not(any(target_os = \"linux\", target_os = \"freebsd\")))"."dependencies"."wgpu"]
-"git" = "https://github.com/gfx-rs/wgpu"
-"rev" = "cddb2f5d80dc0009b2ef6767635140cacf90a007"
+"version" = "31.0.1"
 "default-features" = true
 
 ["target"."cfg(target_family = \"wasm\")"]
@@ -123,8 +120,7 @@
 "features" = ["HtmlCanvasElement"]
 
 ["target"."cfg(target_family = \"wasm\")"."dependencies"."wgpu"]
-"git" = "https://github.com/gfx-rs/wgpu"
-"rev" = "cddb2f5d80dc0009b2ef6767635140cacf90a007"
+"version" = "31.0.1"
 "default-features" = false
 "features" = ["webgl"]
 
@@ -146,9 +142,8 @@
 "features" = ["bmp", "dds", "exr", "ff", "gif", "hdr", "ico", "jpeg", "png", "pnm", "qoi", "rayon", "tga", "tiff", "webp"]
 
 ["dev-dependencies"."naga"]
-# Validate shaders with the same Naga revision used by wgpu at runtime.
-"git" = "https://github.com/gfx-rs/wgpu"
-"rev" = "cddb2f5d80dc0009b2ef6767635140cacf90a007"
+# Validate shaders with the same Naga version that wgpu uses at runtime.
+"version" = "31.0.1"
 "features" = ["wgsl-in"]
 
 [target.'cfg(target_os = "linux")'.dependencies]

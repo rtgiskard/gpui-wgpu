@@ -144,6 +144,7 @@ impl ImagePreblur {
                 format,
                 usage: wgpu::TextureUsages::RENDER_ATTACHMENT | usage,
                 view_formats: &[],
+                texture_binding_view_dimension: None,
             })
         };
         // A pass cannot sample its own attachment: render into a one-shot
